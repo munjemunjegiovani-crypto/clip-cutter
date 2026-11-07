@@ -23,8 +23,9 @@ clip-cutter/
 ## Features
 
 - MP4, MOV, MKV uploads with an ownership/permission checkbox
-- Upload size and length limits
-- Motion and sound detection with adjustable sensitivity
+- Upload size and length limits (defaults: 4 GB and 180 minutes, configurable)
+- Motion and sound detection on a 360p proxy with adjustable sensitivity
+- Live detection progress for long videos
 - Source video previews before upload and during detection
 - Minimum 5-second clips, merging, and download
 - Local dashboard with recent jobs and processing stats
@@ -68,7 +69,7 @@ The API runs at `http://127.0.0.1:5000`. Check it with:
 curl http://127.0.0.1:5000/api/health
 ```
 
-Configure the backend in `backend/.env` (copy `backend/.env.example`). Add every frontend origin that should call the API to `CORS_ORIGINS`.
+Configure the backend in `backend/.env` (copy `backend/.env.example`). Add every frontend origin that should call the API to `CORS_ORIGINS`. Upload limits default to 4 GB (`MAX_UPLOAD_MB=4096`) and 180 minutes (`MAX_DURATION_MINUTES=180`); change those values for other setups. The upload page reads the active limits from the API.
 
 ### Tests
 
@@ -109,12 +110,13 @@ Check `GET /api/health` after deployment. It returns `200` when the database, `f
 
 ```text
 GET   /api/health                        Check the API, database, tools, and limits
+GET   /api/config                        Read the active upload limits
 GET   /api/projects                      List recent local jobs and stats
 POST  /api/projects                      Upload a video with permission=true
 GET   /api/projects/:id                  Read uploaded project metadata
 GET   /api/projects/:id/source           Stream the source video (Range supported)
-POST  /api/projects/:id/detect           Run motion/sound detection
-GET   /api/projects/:id/clips            Read saved clip candidates
+POST  /api/projects/:id/detect           Start motion/sound detection (202)
+GET   /api/projects/:id/clips            Read clips, status, and live progress
 GET   /api/clips/:id/thumbnail           Read a clip thumbnail
 PATCH /api/projects/:id/clips/:clip_id   Keep or remove a clip
 PUT   /api/projects/:id/clips/order      Reorder clips
@@ -136,7 +138,7 @@ curl -X POST http://127.0.0.1:5000/api/projects/1/detect \
   -d '{"motion":true,"sound":true,"sensitivity":6,"minLength":8,"maxClips":10,"target":"all"}'
 ```
 
-Detection runs synchronously on the local CPU with FFmpeg and OpenCV. It samples video motion, measures audio loudness, scores the combined signal, and stores non-overlapping clips that respect the minimum length, maximum clip count, and target length. Each clip also gets a JPEG thumbnail from its midpoint.
+Detection runs in a background worker on the local CPU, so long videos do not time out the request. FFmpeg first builds a 360p, 10 fps proxy; OpenCV measures motion and FFmpeg measures audio loudness on that proxy, then clips are cut from the original file. The clips endpoint reports live progress. Scoring stores non-overlapping clips that respect the minimum length, maximum clip count, and target length. Each clip also gets a JPEG thumbnail from its midpoint.
 
 Export example:
 

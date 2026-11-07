@@ -1,3 +1,4 @@
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -7,7 +8,7 @@ from werkzeug.utils import secure_filename
 
 from ..extensions import db
 from ..models import Clip, Export, Project
-from ..services.analysis import AnalysisError, detect_clips
+from ..services.analysis import detect_clips
 from ..services.export import ExportError, build_merged_video
 from ..services.media import (
     InvalidMedia,
@@ -15,6 +16,7 @@ from ..services.media import (
     has_audio_stream,
     probe_duration_seconds,
 )
+from ..services.progress import get_progress, set_progress
 from ..services.thumbnails import ThumbnailError, generate_clip_thumbnail
 
 clips_bp = Blueprint("clips", __name__, url_prefix="/api")
@@ -89,6 +91,82 @@ def _read_settings(payload):
     }
 
 
+def _run_detection(app, project_id, video_path, duration_seconds, settings, old_thumbnails):
+    """Analyze and save clips in a worker thread so the HTTP request never times out."""
+    with app.app_context():
+        try:
+            candidates = detect_clips(
+                video_path,
+                duration_seconds,
+                settings,
+                lambda percent, stage: set_progress(project_id, percent, stage),
+            )
+        except Exception:
+            app.logger.exception("Video analysis failed")
+            _fail_project(project_id, "Detection failed.")
+            return
+
+        new_thumbnails = []
+        try:
+            Clip.query.filter_by(project_id=project_id).delete(synchronize_session=False)
+            total = max(1, len(candidates))
+            for index, candidate in enumerate(candidates):
+                set_progress(project_id, 98 + ((index + 1) / total) * 2, "Preparing clips")
+                thumbnail_name = None
+                midpoint = (candidate["start_seconds"] + candidate["end_seconds"]) / 2
+                name = f"{uuid4().hex}.jpg"
+                try:
+                    generate_clip_thumbnail(video_path, midpoint, _thumbnail_path(name))
+                except (ThumbnailError, OSError) as exc:
+                    app.logger.warning(
+                        "Could not generate thumbnail for %s at %.2fs: %s",
+                        video_path,
+                        midpoint,
+                        exc,
+                    )
+                else:
+                    thumbnail_name = name
+                    new_thumbnails.append(name)
+
+                db.session.add(
+                    Clip(
+                        project_id=project_id,
+                        order_index=index,
+                        start_seconds=candidate["start_seconds"],
+                        end_seconds=candidate["end_seconds"],
+                        duration_seconds=candidate["duration_seconds"],
+                        score=candidate["score"],
+                        kept=True,
+                        thumbnail_name=thumbnail_name,
+                    )
+                )
+            project = db.session.get(Project, project_id)
+            if project is None:
+                db.session.rollback()
+                return
+            project.status = "complete"
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            for name in new_thumbnails:
+                _remove_thumbnail(name)
+            app.logger.exception("Could not save detection results")
+            _fail_project(project_id, "Detection results could not be saved.")
+            return
+
+        for name in old_thumbnails:
+            _remove_thumbnail(name)
+        set_progress(project_id, 100, "Detection complete")
+
+
+def _fail_project(project_id, message):
+    project = db.session.get(Project, project_id)
+    if project is not None:
+        project.status = "failed"
+        db.session.commit()
+    set_progress(project_id, 0, message)
+
+
 @clips_bp.post("/projects/<int:project_id>/detect")
 def detect(project_id):
     project = db.session.get(Project, project_id)
@@ -108,66 +186,41 @@ def detect(project_id):
 
     old_clips = Clip.query.filter_by(project_id=project.id).all()
     old_thumbnails = [clip.thumbnail_name for clip in old_clips if clip.thumbnail_name]
+    existing = [_clip_data(clip) for clip in old_clips]
 
+    set_progress(project.id, 0, "Queued")
     project.status = "processing"
     db.session.commit()
 
+    app = current_app._get_current_object()
     try:
-        candidates = detect_clips(video_path, project.duration_seconds, settings)
-    except AnalysisError as exc:
-        project.status = "failed"
-        db.session.commit()
-        current_app.logger.exception("Video analysis failed")
-        return api_error(str(exc), 500)
+        threading.Thread(
+            target=_run_detection,
+            args=(
+                app,
+                project.id,
+                video_path,
+                project.duration_seconds,
+                settings,
+                old_thumbnails,
+            ),
+            name=f"detect-{project.id}",
+            daemon=True,
+        ).start()
+    except RuntimeError:
+        _fail_project(project.id, "Detection could not start.")
+        return api_error("Detection could not start.", 500)
 
-    new_thumbnails = []
-    try:
-        Clip.query.filter_by(project_id=project.id).delete(synchronize_session=False)
-        for index, candidate in enumerate(candidates):
-            thumbnail_name = None
-            midpoint = (candidate["start_seconds"] + candidate["end_seconds"]) / 2
-            name = f"{uuid4().hex}.jpg"
-            try:
-                generate_clip_thumbnail(video_path, midpoint, _thumbnail_path(name))
-            except (ThumbnailError, OSError) as exc:
-                current_app.logger.warning(
-                    "Could not generate thumbnail for %s at %.2fs: %s",
-                    video_path,
-                    midpoint,
-                    exc,
-                )
-            else:
-                thumbnail_name = name
-                new_thumbnails.append(name)
-
-            db.session.add(
-                Clip(
-                    project_id=project.id,
-                    order_index=index,
-                    start_seconds=candidate["start_seconds"],
-                    end_seconds=candidate["end_seconds"],
-                    duration_seconds=candidate["duration_seconds"],
-                    score=candidate["score"],
-                    kept=True,
-                    thumbnail_name=thumbnail_name,
-                )
-            )
-        project.status = "complete"
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-        for name in new_thumbnails:
-            _remove_thumbnail(name)
-        project.status = "failed"
-        db.session.commit()
-        current_app.logger.exception("Could not save detection results")
-        return api_error("Detection results could not be saved.", 500)
-
-    for name in old_thumbnails:
-        _remove_thumbnail(name)
-
-    clips = Clip.query.filter_by(project_id=project.id).order_by(Clip.order_index).all()
-    return jsonify({"project": project.to_dict(), "clips": [_clip_data(clip) for clip in clips]})
+    return (
+        jsonify(
+            {
+                "project": project.to_dict(),
+                "clips": existing,
+                "progress": get_progress(project.id),
+            }
+        ),
+        202,
+    )
 
 
 @clips_bp.get("/projects/<int:project_id>/clips")
@@ -177,7 +230,13 @@ def list_clips(project_id):
         return api_error("Project not found.", 404)
 
     clips = Clip.query.filter_by(project_id=project.id).order_by(Clip.order_index).all()
-    return jsonify({"project": project.to_dict(), "clips": [_clip_data(clip) for clip in clips]})
+    return jsonify(
+        {
+            "project": project.to_dict(),
+            "clips": [_clip_data(clip) for clip in clips],
+            "progress": get_progress(project.id),
+        }
+    )
 
 
 @clips_bp.get("/clips/<int:clip_id>/thumbnail")

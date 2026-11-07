@@ -1,6 +1,9 @@
 import math
 import shutil
 import subprocess
+import tempfile
+from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -13,6 +16,8 @@ class AnalysisError(RuntimeError):
 MOTION_SAMPLE_FPS = 2
 AUDIO_SAMPLE_RATE = 8000
 SMOOTHING_WINDOW = 3
+PROXY_HEIGHT = 360
+PROXY_FPS = 10
 
 
 def _smooth(values):
@@ -32,14 +37,95 @@ def _normalize(values):
     return np.clip(values / peak, 0.0, 1.0).astype(np.float32)
 
 
-def _motion_curve(path, duration):
+def _build_proxy(path, duration, output_path, on_progress=None):
+    """Render a small 360p / 10 fps copy so long videos analyze quickly."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise AnalysisError("ffmpeg is not installed.")
+
+    command = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-i",
+        str(path),
+        "-vf",
+        f"scale=-2:{PROXY_HEIGHT},fps={PROXY_FPS}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "30",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "64k",
+        str(output_path),
+    ]
+
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail = deque(maxlen=20)
+    try:
+        for line in process.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            key, _, value = line.partition("=")
+            if key == "out_time_us" and duration > 0:
+                try:
+                    seconds = int(value) / 1_000_000
+                except ValueError:
+                    continue
+                if on_progress:
+                    on_progress(min(1.0, seconds / duration))
+            elif key in {"progress", "frame", "fps", "speed", "bitrate", "total_size", "out_time"}:
+                continue
+            else:
+                tail.append(line)
+        process.wait()
+    finally:
+        if process.stdout:
+            process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+    if process.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        detail = " ".join(tail).strip()
+        raise AnalysisError(
+            f"FFmpeg could not build the analysis proxy. {detail}".strip()
+        )
+
+    if on_progress:
+        on_progress(1.0)
+
+
+def _motion_curve(path, duration, on_progress=None):
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
-        raise AnalysisError("OpenCV could not open the video.")
+        raise AnalysisError("OpenCV could not open the analysis proxy.")
 
     fps = capture.get(cv2.CAP_PROP_FPS)
     if not math.isfinite(fps) or fps <= 0:
-        fps = 30.0
+        fps = PROXY_FPS
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     step = max(1, round(fps / MOTION_SAMPLE_FPS))
     total_seconds = max(1, math.ceil(duration))
     totals = np.zeros(total_seconds, dtype=np.float64)
@@ -62,8 +148,14 @@ def _motion_curve(path, duration):
                     counts[second] += 1
                 previous = gray
             frame_index += 1
+
+            if on_progress and total_frames > 0 and frame_index % 60 == 0:
+                on_progress(min(1.0, frame_index / total_frames))
     finally:
         capture.release()
+
+    if on_progress:
+        on_progress(1.0)
 
     counts[counts == 0] = 1
     return _smooth((totals / counts).astype(np.float32))
@@ -91,10 +183,7 @@ def _audio_curve(path, duration):
         "-",
     ]
 
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=180, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise AnalysisError("Audio decoding timed out.") from exc
+    result = subprocess.run(command, capture_output=True, check=False)
 
     if result.returncode != 0 or not result.stdout:
         return np.zeros(total_seconds, dtype=np.float32)
@@ -133,13 +222,48 @@ def _candidate_peaks(scores, threshold):
     return sorted(peaks, key=lambda item: item[1], reverse=True)
 
 
-def detect_clips(path, duration_seconds, settings):
-    motion_curve = (
-        _normalize(_motion_curve(path, duration_seconds)) if settings["motion"] else None
-    )
-    sound_curve = (
-        _normalize(_audio_curve(path, duration_seconds)) if settings["sound"] else None
-    )
+def detect_clips(path, duration_seconds, settings, on_progress=None):
+    def report(percent, stage):
+        if on_progress:
+            on_progress(percent, stage)
+
+    with tempfile.TemporaryDirectory(prefix="clipcutter-proxy-") as temp_dir:
+        proxy_path = Path(temp_dir) / "proxy.mp4"
+        report(1, "Creating low-resolution proxy")
+        _build_proxy(
+            path,
+            duration_seconds,
+            proxy_path,
+            lambda fraction: report(1 + fraction * 49, "Creating low-resolution proxy"),
+        )
+        report(50, "Proxy ready")
+
+        motion_curve = None
+        sound_curve = None
+        signals = [name for name in ("sound", "motion") if settings[name]]
+        span_start = 52.0
+        span_size = (95.0 - span_start) / max(1, len(signals))
+
+        for index, signal in enumerate(signals):
+            start = span_start + index * span_size
+            if signal == "sound":
+                report(start, "Extracting audio")
+                sound_curve = _normalize(_audio_curve(proxy_path, duration_seconds))
+                report(start + span_size, "Audio ready")
+            else:
+                report(start, "Measuring motion")
+                motion_curve = _normalize(
+                    _motion_curve(
+                        proxy_path,
+                        duration_seconds,
+                        lambda fraction, base=start, size=span_size: report(
+                            base + fraction * size, "Measuring motion"
+                        ),
+                    )
+                )
+                report(start + span_size, "Motion ready")
+
+    report(96, "Scoring candidates")
 
     if motion_curve is not None and sound_curve is not None:
         has_motion = bool(np.any(motion_curve > 0))
@@ -152,6 +276,7 @@ def detect_clips(path, duration_seconds, settings):
         scores = motion_curve if motion_curve is not None else sound_curve
 
     if scores is None:
+        report(98, "No signals available")
         return []
 
     threshold = max(0.2, 0.95 - (settings["sensitivity"] - 1) * 0.07)
@@ -186,5 +311,6 @@ def detect_clips(path, duration_seconds, settings):
         )
         total_duration += end - start
 
+    report(98, "Candidates ready")
     selected.sort(key=lambda clip: clip["start_seconds"])
     return selected

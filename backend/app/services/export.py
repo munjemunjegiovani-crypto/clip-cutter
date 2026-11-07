@@ -1,7 +1,7 @@
 import shutil
 import subprocess
 
-EXPORT_TIMEOUT_SECONDS = 1800
+EXPORT_TIMEOUT_SECONDS = 4 * 60 * 60
 
 
 class ExportError(RuntimeError):

@@ -60,6 +60,7 @@ export function ProjectProvider({ children }) {
   const [status, setStatus] = useState(initial.status);
   const [exportInfo, setExportInfo] = useState(initial.exportInfo);
   const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState({ percent: 0, stage: "Queued" });
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -85,6 +86,7 @@ export function ProjectProvider({ children }) {
         setSource(sourceFromProject(data.project));
         setClips(data.clips);
         setStatus(data.project.status);
+        if (data.progress) setProgress(data.progress);
       } catch (syncError) {
         if (cancelled) return;
         if (syncError.status === 404) {
@@ -111,13 +113,16 @@ export function ProjectProvider({ children }) {
     const timer = window.setInterval(async () => {
       try {
         const data = await getProjectClips(project.id);
+        if (data.progress) setProgress(data.progress);
         if (data.project.status === "complete") {
           setProject(data.project);
           setClips(data.clips);
           setStatus("complete");
+          setProgress({ percent: 100, stage: "Detection complete" });
           setError("");
         } else if (data.project.status === "failed") {
           setStatus("failed");
+          setProgress({ percent: 0, stage: "Detection failed" });
           setError("Detection failed. Check the video and try again.");
         }
       } catch (pollError) {
@@ -126,7 +131,7 @@ export function ProjectProvider({ children }) {
           setError("This project is no longer available.");
         }
       }
-    }, 2500);
+    }, 1200);
 
     return () => window.clearInterval(timer);
   }, [status, project?.id]);
@@ -138,6 +143,7 @@ export function ProjectProvider({ children }) {
     setClips([]);
     setStatus("idle");
     setExportInfo(null);
+    setProgress({ percent: 0, stage: "Queued" });
     setError("");
   }, []);
 
@@ -148,6 +154,7 @@ export function ProjectProvider({ children }) {
     setClips([]);
     setStatus("idle");
     setExportInfo(null);
+    setProgress({ percent: 0, stage: "Queued" });
     setError("");
   }, []);
 
@@ -160,6 +167,7 @@ export function ProjectProvider({ children }) {
     setClips(data.clips);
     setStatus(data.project.status);
     setExportInfo(null);
+    if (data.progress) setProgress(data.progress);
     return data;
   }, []);
 
@@ -177,6 +185,7 @@ export function ProjectProvider({ children }) {
       setPendingFile(null);
       setClips([]);
       setExportInfo(null);
+      setProgress({ percent: 0, stage: "Queued" });
       setStatus("uploaded");
       return uploaded;
     } catch (uploadError) {
@@ -196,14 +205,17 @@ export function ProjectProvider({ children }) {
     setStatus("processing");
     setError("");
     setExportInfo(null);
+    setProgress({ percent: 0, stage: "Queued" });
     try {
       const data = await detectProject(project.id, settings);
       setProject(data.project);
-      setClips(data.clips);
-      setStatus("complete");
+      setClips(data.clips ?? []);
+      setStatus(data.project.status);
+      if (data.progress) setProgress(data.progress);
       return data;
     } catch (detectError) {
       setStatus("failed");
+      setProgress({ percent: 0, stage: "Detection failed" });
       setError(detectError.message);
       return null;
     }
@@ -278,6 +290,7 @@ export function ProjectProvider({ children }) {
       status,
       exportInfo,
       exporting,
+      progress,
       error,
       chooseFile,
       clearSource,
@@ -298,6 +311,7 @@ export function ProjectProvider({ children }) {
       status,
       exportInfo,
       exporting,
+      progress,
       error,
       chooseFile,
       clearSource,

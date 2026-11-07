@@ -47,9 +47,10 @@ class Config:
         "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174",
     )
 
-    MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 500)
+    # Local defaults: 4 GB uploads and 3-hour videos. Override in .env.
+    MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 4096)
     MAX_CONTENT_LENGTH = (MAX_UPLOAD_MB + 1) * 1024 * 1024
-    MAX_DURATION_MINUTES = _env_int("MAX_DURATION_MINUTES", 30)
+    MAX_DURATION_MINUTES = _env_int("MAX_DURATION_MINUTES", 180)
     FILE_RETENTION_HOURS = _env_int("FILE_RETENTION_HOURS", 24)
     CLEANUP_INTERVAL_SECONDS = _env_int("CLEANUP_INTERVAL_SECONDS", 600)
     START_CLEANUP_WORKER = _env_bool("START_CLEANUP_WORKER", True)

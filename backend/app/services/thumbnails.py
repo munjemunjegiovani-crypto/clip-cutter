@@ -2,7 +2,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-THUMBNAIL_TIMEOUT_SECONDS = 60
+THUMBNAIL_TIMEOUT_SECONDS = 300
 
 
 class ThumbnailError(RuntimeError):

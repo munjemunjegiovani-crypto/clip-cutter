@@ -9,6 +9,19 @@ from ..extensions import db
 health_bp = Blueprint("health", __name__, url_prefix="/api")
 
 
+@health_bp.get("/config")
+def public_config():
+    return jsonify(
+        {
+            "limits": {
+                "max_upload_mb": current_app.config["MAX_UPLOAD_MB"],
+                "max_duration_minutes": current_app.config["MAX_DURATION_MINUTES"],
+                "retention_hours": current_app.config["FILE_RETENTION_HOURS"],
+            }
+        }
+    )
+
+
 @health_bp.get("/health")
 def health():
     try:

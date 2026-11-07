@@ -2,6 +2,7 @@ import io
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,6 +103,19 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(response.headers["X-Frame-Options"], "DENY")
 
+        public = self.client.get("/api/config").get_json()
+        self.assertEqual(public["limits"]["max_upload_mb"], 1)
+        self.assertEqual(public["limits"]["max_duration_minutes"], 30)
+
+    def wait_for_detection(self, project_id, timeout=120):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = self.client.get(f"/api/projects/{project_id}/clips").get_json()
+            if data["project"]["status"] in {"complete", "failed"}:
+                return data
+            time.sleep(0.1)
+        self.fail("Detection did not finish before the timeout.")
+
     def test_upload_guards_reject_invalid_requests(self):
         cases = [
             (self.upload(permission="false"), 400, "permission"),
@@ -172,9 +186,12 @@ class ApiTestCase(unittest.TestCase):
                 "target": "all",
             },
         )
-        self.assertEqual(detection.status_code, 200, detection.get_json())
-        detected = detection.get_json()
+        self.assertEqual(detection.status_code, 202, detection.get_json())
+        self.assertEqual(detection.get_json()["project"]["status"], "processing")
+
+        detected = self.wait_for_detection(project_id)
         self.assertEqual(detected["project"]["status"], "complete")
+        self.assertEqual(detected["progress"]["percent"], 100)
         self.assertGreaterEqual(len(detected["clips"]), 1)
 
         export = self.client.post(f"/api/projects/{project_id}/export")

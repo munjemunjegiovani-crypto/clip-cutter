@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import Icon from "../components/Icon";
 import { useProject } from "../context/ProjectContext";
@@ -14,10 +13,10 @@ function formatClock(seconds = 0) {
 }
 
 export default function Processing() {
-  const { project, source, clips, settings, status, error } = useProject();
-  const [progress, setProgress] = useState(status === "complete" ? 100 : 8);
+  const { project, source, clips, settings, status, progress: scanProgress, error } = useProject();
   const navigate = useNavigate();
   const complete = status === "complete";
+  const progress = complete ? 100 : Math.max(0, Math.min(100, scanProgress?.percent ?? 0));
   const totalClips = clips.length;
   const keptClips = clips.filter((clip) => clip.kept).length;
   const videoSource = project ? sourceUrl(project.id) : "";
@@ -29,19 +28,6 @@ export default function Processing() {
     { label: "Score candidates", at: 72 },
     { label: "Prepare clips", at: 94 },
   ];
-
-  useEffect(() => {
-    if (complete) {
-      setProgress(100);
-      return undefined;
-    }
-    if (status !== "processing") return undefined;
-
-    const timer = window.setInterval(() => {
-      setProgress((value) => Math.min(96, value + Math.max(1, Math.round((96 - value) / 12))));
-    }, 900);
-    return () => window.clearInterval(timer);
-  }, [complete, status]);
 
   const logs = [
     { at: 0, tag: "INIT", text: `Reading ${source?.name || "the source video"} on the local API.` },
@@ -231,7 +217,7 @@ export default function Processing() {
                 </span>
                 <h2 className="text-headline-md text-on-surface">{complete ? `${totalClips} ${totalClips === 1 ? "clip" : "clips"} found` : "Reading action peaks"}</h2>
                 <p className="text-body-sm text-on-surface-variant">
-                  {complete ? "Review the candidates before merging." : "This can take a minute on longer videos."}
+                  {complete ? "Review the candidates before merging." : scanProgress?.stage || "Starting analysis..."}
                 </p>
               </div>
             </div>

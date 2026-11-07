@@ -51,6 +51,10 @@ export function uploadProject(file) {
   return request("/api/projects", { method: "POST", body: form });
 }
 
+export function getConfig() {
+  return request("/api/config");
+}
+
 export function getProjects() {
   return request("/api/projects");
 }

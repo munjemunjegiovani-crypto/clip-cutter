@@ -2,18 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Icon from "../components/Icon";
 import { useProject } from "../context/ProjectContext";
-import { sourceUrl } from "../services/api";
+import { getConfig, sourceUrl } from "../services/api";
 import sourceImage from "../assets/images/upload-source.jpg";
 
-const MAX_SIZE_MB = 500;
+const DEFAULT_LIMITS = { max_upload_mb: 4096, max_duration_minutes: 180 };
 const ACCEPTED = ["mp4", "mov", "mkv"];
 const audioBars = [
   20, 35, 25, 50, 30, 65, 45, 80, 95, 100, 75, 60, 35, 40, 55, 70, 85, 92, 65, 45, 30, 40, 50, 75, 40, 20,
 ];
 
 function formatSize(bytes) {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, "")} GB`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDuration(minutes) {
+  if (minutes < 60) return `${minutes} minutes`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours} ${hours === 1 ? "hour" : "hours"}`;
 }
 
 export default function Upload() {
@@ -31,11 +39,27 @@ export default function Upload() {
   const uploading = status === "uploading";
   const [dragging, setDragging] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
+  const [limits, setLimits] = useState(DEFAULT_LIMITS);
   const inputRef = useRef(null);
   const navigate = useNavigate();
 
   const file = source;
   const canContinue = Boolean(file && permission);
+  const maxBytes = limits.max_upload_mb * 1024 * 1024;
+  const maxSizeLabel = formatSize(maxBytes);
+  const maxLengthLabel = formatDuration(limits.max_duration_minutes);
+
+  useEffect(() => {
+    let cancelled = false;
+    getConfig()
+      .then((data) => {
+        if (!cancelled && data?.limits) setLimits(data.limits);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (pendingFile) {
@@ -54,8 +78,8 @@ export default function Upload() {
       setError("Only MP4, MOV, and MKV files are accepted.");
       return;
     }
-    if (nextFile.size > MAX_SIZE_MB * 1024 * 1024) {
-      setError(`That file is too large. The limit is ${MAX_SIZE_MB} MB.`);
+    if (nextFile.size > maxBytes) {
+      setError(`That file is too large. The limit is ${maxSizeLabel}.`);
       return;
     }
     setError("");
@@ -255,7 +279,7 @@ export default function Upload() {
                       </span>
                       <span className="flex items-center gap-space-xs rounded-lg bg-surface-container-lowest px-space-sm py-1.5 font-mono text-code-xs text-on-surface-variant">
                         <Icon name="sd_card_alert" className="text-[16px] text-primary" />
-                        Max {MAX_SIZE_MB} MB
+                        Max {maxSizeLabel}
                       </span>
                     </div>
                   </div>
@@ -339,8 +363,8 @@ export default function Upload() {
               <ul className="space-y-space-sm">
                 {[
                   { icon: "movie", label: "Format", value: "MP4, MOV, or MKV" },
-                  { icon: "data_usage", label: "Maximum size", value: `${MAX_SIZE_MB} MB` },
-                  { icon: "schedule", label: "Maximum length", value: "30 minutes" },
+                  { icon: "data_usage", label: "Maximum size", value: maxSizeLabel },
+                  { icon: "schedule", label: "Maximum length", value: maxLengthLabel },
                 ].map((item) => (
                   <li key={item.label} className="flex items-center justify-between rounded-xl bg-surface-container-lowest/70 px-space-sm py-2.5">
                     <span className="flex items-center gap-space-xs text-body-sm text-on-surface-variant">
